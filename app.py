@@ -389,7 +389,7 @@ def predict():
                 "error": "Imagen rechazada: No se detecta tejido foliar vegetal compatible con palma de aceite."
             }), 400
 
-        # Filtro 3: Anti-OOD (IsolationForest calibrado con tus pruebas)
+        # Filtro 3: Anti-OOD (IsolationForest calibrado)
         score_anomalia = 0.0
         if detector_dominio is not None:
             feat = extraer_descriptores_fisionomicos(bokeh_img).reshape(1, -1)
@@ -421,16 +421,8 @@ def predict():
                 # Índices: 0=MANCHAS FOLIARES, 1=MARCHITEZ AVANZADA, 2=MARCHITEZ SORPRESIVA, 3=SANA
                 prob_sana = float(probs[3])
                 prob_enferma_acumulada = float(np.sum(probs[:3]))
-                certeza_binaria = max(prob_sana, prob_enferma_acumulada)
 
                 print(f"[DEBUG] yolo={yolo_conf:.2f} | veg={veg_ratio:.2f} | ood={score_anomalia:.4f} | sana={prob_sana:.2f} | enf={prob_enferma_acumulada:.2f}")
-
-                # Filtro 4: Solo rechazar si ni siquiera hay certeza binaria (Sana vs Enferma)
-                if certeza_binaria < 0.65:
-                    return jsonify({
-                        "success": False,
-                        "error": "Diagnóstico incierto: La imagen no coincide con los patrones foliares de palma de aceite."
-                    }), 400
                 
                 # 4. Clasificación Jerárquica de 2 Etapas (sin inflar artificialmente la confianza)
                 if prob_enferma_acumulada > prob_sana:
