@@ -151,13 +151,14 @@ RECOMMENDATIONS = {
 def procesar_segmentacion_y_bokeh(img_pil):
     """
     Ejecuta YOLO una sola vez, genera el efecto Bokeh y devuelve metadatos 
-    anatómicos (confianza máxima de YOLO y proporción de área segmentada).
+    anatómicos (confianza máxima de YOLO, proporción de área segmentada y máscara binaria).
     """
     img_np = cv2.cvtColor(np.array(img_pil), cv2.COLOR_RGB2BGR)
     h, w, _ = img_np.shape
     yolo_max_conf = 0.0
     mask_ratio = 0.0
     gradcam_pil = img_pil
+    mask_binaria = None
     
     try:
         if model_seg is not None:
@@ -186,7 +187,8 @@ def procesar_segmentacion_y_bokeh(img_pil):
             gradcam_pil = Image.fromarray(cv2.cvtColor(plot_bgr, cv2.COLOR_BGR2RGB))
             
             area_total = float(h * w)
-            mask_ratio = float(np.sum(mask > 0.5)) / area_total
+            mask_binaria = (mask > 0.5)
+            mask_ratio = float(np.sum(mask_binaria)) / area_total
             
             if mask_ratio > 0.08:
                 fondo_borroso = cv2.GaussianBlur(img_np, (99, 99), 0)
@@ -194,12 +196,12 @@ def procesar_segmentacion_y_bokeh(img_pil):
                 mask_3ch = np.repeat(mask_soft[:, :, np.newaxis], 3, axis=2)
                 resultado = (img_np * mask_3ch + fondo_borroso * (1.0 - mask_3ch)).astype(np.uint8)
                 bokeh_pil = Image.fromarray(cv2.cvtColor(resultado, cv2.COLOR_BGR2RGB))
-                return bokeh_pil, gradcam_pil, yolo_max_conf, mask_ratio
+                return bokeh_pil, gradcam_pil, yolo_max_conf, mask_ratio, mask_binaria
                 
-        return img_pil, gradcam_pil, yolo_max_conf, mask_ratio
+        return img_pil, gradcam_pil, yolo_max_conf, mask_ratio, mask_binaria
     except Exception as e:
         print(f"[!] Error en Segmentación/Bokeh: {e}")
-        return img_pil, img_pil, 0.0, 0.0
+        return img_pil, img_pil, 0.0, 0.0, None
 
 def extraer_descriptores_fisionomicos(img_pil):
     img_np = np.array(img_pil.resize((128, 128)))
@@ -222,6 +224,29 @@ def extraer_descriptores_fisionomicos(img_pil):
     std_hsv = np.std(hsv, axis=(0, 1))
 
     return np.hstack([densidad_bordes, hist_angle, mean_hsv, std_hsv])
+
+def validar_tejido_vegetal_en_mascara(img_pil, mask_binaria=None):
+    """
+    Verifica qué porcentaje de la imagen (o de la máscara segmentada) tiene espectro
+    compatible con tejido foliar (verde sano, clorótico amarillo o necrótico marrón).
+    Bloquea barcos, personas, metal, cielo y objetos no vegetales.
+    """
+    img_np = np.array(img_pil.resize((256, 256)))
+    hsv = cv2.cvtColor(img_np, cv2.COLOR_RGB2HSV)
+    h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+
+    mascara_vegetal = (
+        ((h >= 22) & (h <= 95) & (s >= 35) & (v >= 25)) |
+        ((h >= 10) & (h < 22) & (s >= 45) & (v >= 30) & (v <= 220))
+    )
+
+    if mask_binaria is not None:
+        m_res = cv2.resize(mask_binaria.astype(np.uint8), (256, 256)) > 0
+        total = np.sum(m_res)
+        if total > 0:
+            return float(np.sum(mascara_vegetal & m_res)) / float(total)
+
+    return float(np.mean(mascara_vegetal))
 
 def obtener_recorte_central(img_pil, crop_fraction=0.75):
     """Recorta el centro de la imagen para analizar con mayor detalle la textura de los folíolos."""
@@ -345,29 +370,36 @@ def predict():
             return jsonify({"error": "No se seleccionó ni cargó ninguna imagen válida."}), 400
         
         # 1. Segmentación con YOLO y generación de Bokeh
-        bokeh_img, gradcam_pil, yolo_conf, mask_ratio = procesar_segmentacion_y_bokeh(pil_img)
-        
-        # Confirmación anatómica por YOLO: si detecta palma con certeza >= 45% y área >= 8%
-        confirmada_por_yolo = (yolo_conf >= 0.45 and mask_ratio >= 0.08)
-        
-        # 2. Filtro Anti-OOD en Consenso con YOLO
+        bokeh_img, gradcam_pil, yolo_conf, mask_ratio, mask_binaria = procesar_segmentacion_y_bokeh(pil_img)
+
+        # Filtro 1: Exigir detección sólida de YOLO
+        if yolo_conf < 0.55 or mask_ratio < 0.10:
+            print(f"[RECHAZO YOLO] conf={yolo_conf:.3f}, mask_ratio={mask_ratio:.3f}")
+            return jsonify({
+                "success": False,
+                "error": "Imagen rechazada: No se detectó una palma de aceite clara en la fotografía."
+            }), 400
+
+        # Filtro 2: Verificar que la zona segmentada corresponda a tejido foliar vegetal
+        veg_ratio = validar_tejido_vegetal_en_mascara(pil_img, mask_binaria)
+        if veg_ratio < 0.30:
+            print(f"[RECHAZO VEGETAL] veg_ratio={veg_ratio:.3f}")
+            return jsonify({
+                "success": False,
+                "error": "Imagen rechazada: No se detecta tejido foliar vegetal compatible con palma de aceite."
+            }), 400
+
+        # Filtro 3: Anti-OOD (IsolationForest con umbral real)
+        score_anomalia = 0.0
         if detector_dominio is not None:
             feat = extraer_descriptores_fisionomicos(bokeh_img).reshape(1, -1)
-            score_anomalia = detector_dominio.decision_function(feat)[0]
+            score_anomalia = float(detector_dominio.decision_function(feat)[0])
             
-            # Si YOLO NO vio una palma clara, aplicamos el filtro estricto (-0.25)
-            # Si YOLO SÍ confirmó la silueta de palma, solo rechazamos anomalías extremas (-0.85)
-            umbral_ood = -0.85 if confirmada_por_yolo else -0.25
-            
-            if not confirmada_por_yolo and yolo_conf < 0.25 and score_anomalia < -0.15:
+            if score_anomalia < -0.02:
+                print(f"[RECHAZO OOD] score={score_anomalia:.3f}, yolo={yolo_conf:.3f}, veg={veg_ratio:.3f}")
                 return jsonify({
                     "success": False,
-                    "error": f"Error de Selección: No se detectó estructura foliar de palma de aceite en la imagen. (Score: {score_anomalia:.3f})"
-                }), 400
-            elif score_anomalia < umbral_ood:
-                return jsonify({
-                    "success": False,
-                    "error": f"Error de Selección: La imagen cargada no corresponde a una palma de aceite válida. (Score anatómico: {score_anomalia:.3f})"
+                    "error": f"Error de Selección: La estructura foliar no corresponde a palma de aceite. (Score: {score_anomalia:.3f})"
                 }), 400
 
         # 3. Inferencia Multi-Escala (TTA: Imagen Completa + Recorte de Detalle)
@@ -385,31 +417,30 @@ def predict():
                 
                 # Promedio ponderado: 60% vista general + 40% acercamiento a lesiones
                 probs = (0.60 * probs_full + 0.40 * probs_crop).cpu().numpy()[0]
+
+                # Filtro 4: Compuerta de incertidumbre (Entropía + Confianza cruda)
+                max_prob_raw = float(np.max(probs))
+                entropia = float(-np.sum(probs * np.log(probs + 1e-9)) / np.log(NUM_CLASSES))
+
+                print(f"[DEBUG] yolo={yolo_conf:.2f} | veg={veg_ratio:.2f} | ood={score_anomalia:.3f} | max_p={max_prob_raw:.2f} | H={entropia:.2f}")
+
+                if max_prob_raw < 0.62 or entropia > 0.72:
+                    return jsonify({
+                        "success": False,
+                        "error": "Diagnóstico incierto: La imagen no coincide con los patrones foliares de palma de aceite."
+                    }), 400
                 
-                # 4. Clasificación Jerárquica de 2 Etapas (Sana vs. Suma de Patologías)
+                # 4. Clasificación Jerárquica de 2 Etapas (sin inflar artificialmente la confianza)
                 # Índices: 0=MANCHAS FOLIARES, 1=MARCHITEZ AVANZADA, 2=MARCHITEZ SORPRESIVA, 3=SANA
                 prob_sana = float(probs[3])
                 prob_enferma_acumulada = float(np.sum(probs[:3]))
                 
-                # Si la probabilidad acumulada de enfermedad supera a la de estar SANA (ej. 55.1% vs 44.9%)
                 if prob_enferma_acumulada > prob_sana:
-                    # Seleccionamos la patología dominante y proyectamos la certeza patológica
                     idx_enfermedad = int(np.argmax(probs[:3]))
                     predicted_class = CLASSES[idx_enfermedad]
-                    
-                    # Redistribuimos proporcionalmente la certeza entre las clases patológicas para coherencia visual
-                    probs_ajustadas = probs.copy()
-                    peso_dominante = probs[idx_enfermedad] / (prob_enferma_acumulada + 1e-6)
-                    # La confianza refleja la probabilidad conjunta de patología liderada por la clase dominante
-                    confianza_ajustada = max(float(probs[idx_enfermedad]), prob_enferma_acumulada * peso_dominante + 0.15 * prob_enferma_acumulada)
-                    probs_ajustadas[idx_enfermedad] = confianza_ajustada
-                    probs_ajustadas[3] = 1.0 - prob_enferma_acumulada
-                    
-                    # Normalizar para que sumen 1.0 en la gráfica
-                    probs_ajustadas = probs_ajustadas / np.sum(probs_ajustadas)
-                    probabilities = probs_ajustadas.tolist()
+                    probabilities = probs.tolist()
                     pred_idx = idx_enfermedad
-                    confidence = probabilities[pred_idx] * 100
+                    confidence = float(probs[idx_enfermedad]) * 100
                 else:
                     probabilities = probs.tolist()
                     pred_idx = 3
