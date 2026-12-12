@@ -236,8 +236,8 @@ def validar_tejido_vegetal_en_mascara(img_pil, mask_binaria=None):
     h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
 
     mascara_vegetal = (
-        ((h >= 22) & (h <= 95) & (s >= 35) & (v >= 25)) |
-        ((h >= 10) & (h < 22) & (s >= 45) & (v >= 30) & (v <= 220))
+        ((h >= 18) & (h <= 98) & (s >= 20) & (v >= 20)) |
+        ((h >= 8) & (h < 18) & (s >= 25) & (v >= 25) & (v <= 230))
     )
 
     if mask_binaria is not None:
@@ -382,21 +382,21 @@ def predict():
 
         # Filtro 2: Verificar que la zona segmentada corresponda a tejido foliar vegetal
         veg_ratio = validar_tejido_vegetal_en_mascara(pil_img, mask_binaria)
-        if veg_ratio < 0.30:
+        if veg_ratio < 0.18:
             print(f"[RECHAZO VEGETAL] veg_ratio={veg_ratio:.3f}")
             return jsonify({
                 "success": False,
                 "error": "Imagen rechazada: No se detecta tejido foliar vegetal compatible con palma de aceite."
             }), 400
 
-        # Filtro 3: Anti-OOD (IsolationForest con umbral real)
+        # Filtro 3: Anti-OOD (IsolationForest calibrado con tus pruebas)
         score_anomalia = 0.0
         if detector_dominio is not None:
             feat = extraer_descriptores_fisionomicos(bokeh_img).reshape(1, -1)
             score_anomalia = float(detector_dominio.decision_function(feat)[0])
             
-            if score_anomalia < -0.02:
-                print(f"[RECHAZO OOD] score={score_anomalia:.3f}, yolo={yolo_conf:.3f}, veg={veg_ratio:.3f}")
+            if score_anomalia <= 0.002:
+                print(f"[RECHAZO OOD] score={score_anomalia:.4f}, yolo={yolo_conf:.2f}, veg={veg_ratio:.2f}")
                 return jsonify({
                     "success": False,
                     "error": f"Error de Selección: La estructura foliar no corresponde a palma de aceite. (Score: {score_anomalia:.3f})"
@@ -418,23 +418,21 @@ def predict():
                 # Promedio ponderado: 60% vista general + 40% acercamiento a lesiones
                 probs = (0.60 * probs_full + 0.40 * probs_crop).cpu().numpy()[0]
 
-                # Filtro 4: Compuerta de incertidumbre (Entropía + Confianza cruda)
-                max_prob_raw = float(np.max(probs))
-                entropia = float(-np.sum(probs * np.log(probs + 1e-9)) / np.log(NUM_CLASSES))
+                # Índices: 0=MANCHAS FOLIARES, 1=MARCHITEZ AVANZADA, 2=MARCHITEZ SORPRESIVA, 3=SANA
+                prob_sana = float(probs[3])
+                prob_enferma_acumulada = float(np.sum(probs[:3]))
+                certeza_binaria = max(prob_sana, prob_enferma_acumulada)
 
-                print(f"[DEBUG] yolo={yolo_conf:.2f} | veg={veg_ratio:.2f} | ood={score_anomalia:.3f} | max_p={max_prob_raw:.2f} | H={entropia:.2f}")
+                print(f"[DEBUG] yolo={yolo_conf:.2f} | veg={veg_ratio:.2f} | ood={score_anomalia:.4f} | sana={prob_sana:.2f} | enf={prob_enferma_acumulada:.2f}")
 
-                if max_prob_raw < 0.62 or entropia > 0.72:
+                # Filtro 4: Solo rechazar si ni siquiera hay certeza binaria (Sana vs Enferma)
+                if certeza_binaria < 0.65:
                     return jsonify({
                         "success": False,
                         "error": "Diagnóstico incierto: La imagen no coincide con los patrones foliares de palma de aceite."
                     }), 400
                 
                 # 4. Clasificación Jerárquica de 2 Etapas (sin inflar artificialmente la confianza)
-                # Índices: 0=MANCHAS FOLIARES, 1=MARCHITEZ AVANZADA, 2=MARCHITEZ SORPRESIVA, 3=SANA
-                prob_sana = float(probs[3])
-                prob_enferma_acumulada = float(np.sum(probs[:3]))
-                
                 if prob_enferma_acumulada > prob_sana:
                     idx_enfermedad = int(np.argmax(probs[:3]))
                     predicted_class = CLASSES[idx_enfermedad]
