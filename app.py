@@ -229,7 +229,7 @@ def validar_tejido_vegetal_en_mascara(img_pil, mask_binaria=None):
     """
     Verifica qué porcentaje de la imagen (o de la máscara segmentada) tiene espectro
     compatible con tejido foliar (verde sano, clorótico amarillo o necrótico marrón).
-    Bloquea barcos, personas, metal, cielo y objetos no vegetales.
+    Bloquea barcos, personas, carros, metal, cielo y objetos no vegetales.
     """
     img_np = np.array(img_pil.resize((256, 256)))
     hsv = cv2.cvtColor(img_np, cv2.COLOR_RGB2HSV)
@@ -382,20 +382,20 @@ def predict():
 
         # Filtro 2: Verificar que la zona segmentada corresponda a tejido foliar vegetal
         veg_ratio = validar_tejido_vegetal_en_mascara(pil_img, mask_binaria)
-        if veg_ratio < 0.18:
+        if veg_ratio < 0.25:
             print(f"[RECHAZO VEGETAL] veg_ratio={veg_ratio:.3f}")
             return jsonify({
                 "success": False,
                 "error": "Imagen rechazada: No se detecta tejido foliar vegetal compatible con palma de aceite."
             }), 400
 
-        # Filtro 3: Anti-OOD (IsolationForest calibrado)
+        # Filtro 3: Anti-OOD (IsolationForest relajado para no rechazar palmas en primer plano)
         score_anomalia = 0.0
         if detector_dominio is not None:
             feat = extraer_descriptores_fisionomicos(bokeh_img).reshape(1, -1)
             score_anomalia = float(detector_dominio.decision_function(feat)[0])
             
-            if score_anomalia <= 0.002:
+            if score_anomalia < -0.15:
                 print(f"[RECHAZO OOD] score={score_anomalia:.4f}, yolo={yolo_conf:.2f}, veg={veg_ratio:.2f}")
                 return jsonify({
                     "success": False,
